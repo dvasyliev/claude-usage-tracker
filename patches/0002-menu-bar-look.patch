@@ -98,7 +98,7 @@ index 6dbfb86..e7ec340 100644
 +                displayText = short(apiUsage.usedAmount)
              case .both:
 -                displayText = "\(apiUsage.formattedUsed)/\(apiUsage.formattedTotal)"
-+                displayText = "\(short(apiUsage.usedAmount))/\(short(apiUsage.totalCredits))"
++                displayText = "\(short(apiUsage.usedAmount))/\(short(apiUsage.totalCredits).replacingOccurrences(of: "$", with: ""))"
              }
  
              return MetricData(
