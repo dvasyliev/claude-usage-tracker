@@ -1,0 +1,558 @@
+From 4a7391fd401e85c1f18ac9a7bd87a05d819cde40 Mon Sep 17 00:00:00 2001
+From: Dmytro Vasyliev <24624324+dvasyliev@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:11:08 +0100
+Subject: [PATCH] feat: stacked menu bar metrics, percentages and API credits
+ bar
+
+- Stack any metric under the first enabled progress bar
+- Optional percentage before a progress bar, metric label after it
+- API credits as a progress bar or amount, with optional cents
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../MenuBar/MenuBarIconRenderer.swift         | 119 +++++++++++++-----
+ Claude Usage/MenuBar/StatusBarUIManager.swift |  51 +++++++-
+ .../Shared/Models/MenuBarIconConfig.swift     |  14 +++
+ .../Settings/Components/IconStylePicker.swift |  13 +-
+ .../Settings/Components/MetricIconCard.swift  |  51 ++++++++
+ .../Profile/AppearanceSettingsView.swift      |  26 ++++
+ 6 files changed, 235 insertions(+), 39 deletions(-)
+
+diff --git a/Claude Usage/MenuBar/MenuBarIconRenderer.swift b/Claude Usage/MenuBar/MenuBarIconRenderer.swift
+index 6dbfb86..e7ec340 100644
+--- a/Claude Usage/MenuBar/MenuBarIconRenderer.swift	
++++ b/Claude Usage/MenuBar/MenuBarIconRenderer.swift	
+@@ -23,7 +23,9 @@ final class MenuBarIconRenderer {
+         colorMode: MenuBarColorMode,
+         singleColorHex: String,
+         showIconName: Bool,
+-        showNextSessionTime: Bool
++        showNextSessionTime: Bool,
++        compact: Bool = false,
++        stackLabelWidth: CGFloat = 10
+     ) -> NSImage {
+         // Get the metric value and percentage
+         let metricData = getMetricData(
+@@ -65,14 +67,31 @@ final class MenuBarIconRenderer {
+         }()
+         let showPaceMarker = globalConfig.showPaceMarker
+ 
+-        // API is ALWAYS text-based (no icon styles)
++        // API credits are either a progress bar with the amount in front or plain text
++        if metricType == .api, config.iconStyle == .progressBar, let apiUsage {
++            return createProgressBarStyle(
++                metricType: metricType,
++                metricData: metricData,
++                isDarkMode: isDarkMode,
++                colorMode: colorMode,
++                singleColorHex: singleColorHex,
++                showIconName: showIconName,
++                showNextSessionTime: false,
++                usage: usage,
++                showPercentage: true,
++                compact: compact,
++                valueText: metricData.displayText,
++                stackLabelWidth: compact ? stackLabelWidth : 19
++            )
++        }
+         if metricType == .api {
+             return createAPITextStyle(
+                 metricData: metricData,
+                 isDarkMode: isDarkMode,
+                 colorMode: colorMode,
+                 singleColorHex: singleColorHex,
+-                showIconName: showIconName
++                showIconName: showIconName,
++                compact: compact
+             )
+         }
+ 
+@@ -104,7 +123,10 @@ final class MenuBarIconRenderer {
+                 usage: usage,
+                 timeMarkerFraction: timeMarkerFraction,
+                 paceStatus: paceStatus,
+-                showPaceMarker: showPaceMarker
++                showPaceMarker: showPaceMarker,
++                showPercentage: config.showPercentage ?? false,
++                compact: compact,
++                stackLabelWidth: stackLabelWidth
+             )
+         case .percentageOnly:
+             return createPercentageOnlyStyle(
+@@ -272,14 +294,19 @@ final class MenuBarIconRenderer {
+                 showRemaining: showRemaining
+             )
+ 
++            // Whole amounts unless precision is on, to save menu bar space
++            let short = { (amount: Double) -> String in
++                let number = config.showPrecision == true ? String(format: "%.2f", amount) : String(Int(amount))
++                return apiUsage.currency == "USD" ? "$\(number)" : "\(number) \(apiUsage.currency)"
++            }
+             let displayText: String
+             switch config.apiDisplayMode {
+             case .remaining:
+-                displayText = apiUsage.formattedRemaining
++                displayText = short(apiUsage.remainingAmount)
+             case .used:
+-                displayText = apiUsage.formattedUsed
++                displayText = short(apiUsage.usedAmount)
+             case .both:
+-                displayText = "\(apiUsage.formattedUsed)/\(apiUsage.formattedTotal)"
++                displayText = "\(short(apiUsage.usedAmount))/\(short(apiUsage.totalCredits))"
+             }
+ 
+             return MetricData(
+@@ -417,14 +444,23 @@ final class MenuBarIconRenderer {
+         usage: ClaudeUsage,
+         timeMarkerFraction: CGFloat? = nil,
+         paceStatus: PaceStatus? = nil,
+-        showPaceMarker: Bool = false
++        showPaceMarker: Bool = false,
++        showPercentage: Bool = false,
++        compact: Bool = false,
++        valueText: String? = nil,
++        stackLabelWidth: CGFloat = 10
+     ) -> NSImage {
+-        // For progress bar: show "S" or "W" before the bar (not full prefix)
+-        let labelWidth: CGFloat = showIconName ? 10 : 0
++        let labelWidth: CGFloat = showIconName ? stackLabelWidth : 0
+         let barWidth: CGFloat = 40
+         let spacing: CGFloat = showIconName ? 2 : 0
+-        let totalWidth = labelWidth + spacing + barWidth + 2
+-        let height: CGFloat = 18
++        // Fixed column, so stacked rows line up
++        let percentFont = NSFont.monospacedDigitSystemFont(ofSize: compact ? 9 : 10, weight: .medium)
++        let percentWidth: CGFloat = showPercentage
++            ? ceil(max(("100%" as NSString).size(withAttributes: [.font: percentFont]).width,
++                       ((valueText ?? "") as NSString).size(withAttributes: [.font: percentFont]).width)) + 3
++            : 0
++        let totalWidth = labelWidth + spacing + percentWidth + barWidth + 2
++        let height: CGFloat = compact ? 10 : 18
+ 
+         let image = NSImage(size: NSSize(width: totalWidth, height: height))
+ 
+@@ -439,30 +475,24 @@ final class MenuBarIconRenderer {
+ 
+         var xOffset: CGFloat = 1
+ 
+-        // Draw label before bar (just "S" or "W")
+-        if showIconName {
+-            let labelAttributes: [NSAttributedString.Key: Any] = [
+-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+-                .foregroundColor: textColor.withAlphaComponent(0.9)
+-            ]
+-            let label = (metricType == .session ? "S" : "W") as NSString
+-            let labelSize = label.size(withAttributes: labelAttributes)
+-            label.draw(
+-                at: NSPoint(x: xOffset, y: (height - labelSize.height) / 2),
+-                withAttributes: labelAttributes
+-            )
+-            xOffset += labelWidth + spacing
++        if showPercentage {
++            let attributes: [NSAttributedString.Key: Any] = [.font: percentFont, .foregroundColor: textColor]
++            let text = (valueText ?? "\(Int(metricData.percentage.rounded()))%") as NSString
++            let size = text.size(withAttributes: attributes)
++            text.draw(at: NSPoint(x: xOffset + percentWidth - 3 - size.width, y: (height - size.height) / 2),
++                      withAttributes: attributes)
++            xOffset += percentWidth
+         }
+ 
+         // Progress bar
+-        let barHeight: CGFloat = 9  // Slightly taller
++        let barHeight: CGFloat = compact ? 6 : 9
+         let barY = (height - barHeight) / 2
+ 
+         // Background
+         let bgPath = NSBezierPath(
+             roundedRect: NSRect(x: xOffset, y: barY, width: barWidth, height: barHeight),
+-            xRadius: 4,
+-            yRadius: 4
++            xRadius: barHeight / 2,
++            yRadius: barHeight / 2
+         )
+         backgroundColor.setFill()
+         bgPath.fill()
+@@ -472,8 +502,8 @@ final class MenuBarIconRenderer {
+         if fillWidth > 1 {
+             let fillPath = NSBezierPath(
+                 roundedRect: NSRect(x: xOffset, y: barY, width: fillWidth, height: barHeight),
+-                xRadius: 4,
+-                yRadius: 4
++                xRadius: barHeight / 2,
++                yRadius: barHeight / 2
+             )
+             fillColor.setFill()
+             fillPath.fill()
+@@ -507,6 +537,25 @@ final class MenuBarIconRenderer {
+             }
+         }
+ 
++        // Short metric label after the bar
++        if showIconName {
++            let labelAttributes: [NSAttributedString.Key: Any] = [
++                .font: NSFont.systemFont(ofSize: compact ? 9 : 10, weight: .semibold),
++                .foregroundColor: textColor.withAlphaComponent(0.9)
++            ]
++            let label: NSString = switch metricType {
++            case .session: "S"
++            case .week: "W"
++            case .fable: "F"
++            case .api: "API"
++            }
++            let labelSize = label.size(withAttributes: labelAttributes)
++            label.draw(
++                at: NSPoint(x: xOffset + barWidth + spacing + 1, y: (height - labelSize.height) / 2),
++                withAttributes: labelAttributes
++            )
++        }
++
+         return image
+     }
+ 
+@@ -731,9 +780,11 @@ final class MenuBarIconRenderer {
+         isDarkMode: Bool,
+         colorMode: MenuBarColorMode,
+         singleColorHex: String,
+-        showIconName: Bool
++        showIconName: Bool,
++        compact: Bool = false
+     ) -> NSImage {
+-        let font = NSFont.systemFont(ofSize: 11, weight: .medium)
++        let font = NSFont.systemFont(ofSize: compact ? 9 : 11, weight: .medium)
++        let height: CGFloat = compact ? 10 : 18
+ 
+         // Use isDarkMode to determine correct foreground color for menu bar
+         let textColor: NSColor = menuBarForegroundColor(isDarkMode: isDarkMode)
+@@ -752,12 +803,12 @@ final class MenuBarIconRenderer {
+         ]
+ 
+         let textSize = fullText.size(withAttributes: attributes)
+-        let image = NSImage(size: NSSize(width: textSize.width + 4, height: 18))
++        let image = NSImage(size: NSSize(width: textSize.width + 4, height: height))
+ 
+         image.lockFocus()
+         defer { image.unlockFocus() }
+ 
+-        let textY = (18 - textSize.height) / 2
++        let textY = (height - textSize.height) / 2
+         fullText.draw(at: NSPoint(x: 2, y: textY), withAttributes: attributes)
+ 
+         return image
+diff --git a/Claude Usage/MenuBar/StatusBarUIManager.swift b/Claude Usage/MenuBar/StatusBarUIManager.swift
+index 48ba4a4..4cf97fc 100644
+--- a/Claude Usage/MenuBar/StatusBarUIManager.swift	
++++ b/Claude Usage/MenuBar/StatusBarUIManager.swift	
+@@ -622,8 +622,52 @@ final class StatusBarUIManager {
+             return
+         }
+ 
++        // A metric marked as stacked is drawn under the first enabled bar, in one status item
++        let first = config.firstEnabledMetric
++        let marked = config.enabledMetrics.first {
++            guard $0.stackUnderSession == true, $0.metricType != first?.metricType else { return false }
++            return $0.metricType == .api ? apiUsage != nil : $0.iconStyle == .progressBar
++        }
++        let base = first.flatMap { $0.metricType != .api && $0.iconStyle == .progressBar ? $0 : nil }
++        let second = base == nil ? nil : marked
++        for type in MenuBarMetricType.allCases {
++            statusItems[type]?.isVisible = second?.metricType != type
++        }
++
++        if let base, let second, let button = statusItems[base.metricType]?.button {
++            let menuBarIsDark = resolveMenuBarIsDark(for: button)
++            // Same label column in both rows, so the bars line up
++            let labelWidth: CGFloat = second.metricType == .api && second.iconStyle == .progressBar ? 17 : 10
++            let rows = [base, second].map { metric in
++                renderer.createImage(
++                    for: metric.metricType,
++                    config: metric,
++                    globalConfig: config,
++                    usage: usage,
++                    apiUsage: apiUsage,
++                    isDarkMode: menuBarIsDark,
++                    colorMode: config.colorMode,
++                    singleColorHex: config.singleColorHex,
++                    showIconName: config.showIconNames,
++                    showNextSessionTime: metric.showNextSessionTime,
++                    compact: true,
++                    stackLabelWidth: labelWidth
++                )
++            }
++            let size = NSSize(width: max(rows[0].size.width, rows[1].size.width),
++                              height: rows[0].size.height + rows[1].size.height)
++            let image = NSImage(size: size)
++            image.lockFocus()
++            rows[1].draw(at: NSPoint(x: size.width - rows[1].size.width, y: 0), from: .zero, operation: .sourceOver, fraction: 1)
++            rows[0].draw(at: NSPoint(x: size.width - rows[0].size.width, y: rows[1].size.height), from: .zero, operation: .sourceOver, fraction: 1)
++            image.unlockFocus()
++            image.isTemplate = config.colorMode == .monochrome && !config.showPaceMarker
++            button.image = image
++        }
++
+         // Normal metric display
+-        for metricConfig in config.enabledMetrics {
++        let stackedTypes = second.map { [base?.metricType, $0.metricType] } ?? []
++        for metricConfig in config.enabledMetrics where !stackedTypes.contains(metricConfig.metricType) {
+             guard let statusItem = statusItems[metricConfig.metricType],
+                   let button = statusItem.button else {
+                 continue
+@@ -667,6 +711,11 @@ final class StatusBarUIManager {
+         guard let metricConfig = config.config(for: metricType) else {
+             return
+         }
++        // A stacked status item is drawn from both metrics
++        if config.enabledMetrics.contains(where: { $0.stackUnderSession == true }) {
++            updateAllButtons(usage: usage, apiUsage: apiUsage)
++            return
++        }
+ 
+         // Get the actual menu bar appearance from the button's effective appearance
+         let menuBarIsDark = resolveMenuBarIsDark(for: button)
+diff --git a/Claude Usage/Shared/Models/MenuBarIconConfig.swift b/Claude Usage/Shared/Models/MenuBarIconConfig.swift
+index 566e4ed..20a24e0 100644
+--- a/Claude Usage/Shared/Models/MenuBarIconConfig.swift	
++++ b/Claude Usage/Shared/Models/MenuBarIconConfig.swift	
+@@ -178,6 +178,13 @@ struct MetricIconConfig: Codable, Equatable {
+     /// Session-specific configuration
+     var showNextSessionTime: Bool
+ 
++    /// Optional so configurations saved by older versions still decode
++    var showPercentage: Bool?
++    /// Draw this metric under the first enabled one
++    var stackUnderSession: Bool?
++    /// API credits with cents
++    var showPrecision: Bool?
++
+     init(
+         metricType: MenuBarMetricType,
+         isEnabled: Bool = false,
+@@ -466,6 +473,13 @@ struct MenuBarIconConfiguration: Codable, Equatable {
+         // Note: We don't encode monochromeMode anymore - it's only for reading legacy data
+     }
+ 
++    /// The top enabled card in Appearance, the one a stacked metric goes under
++    var firstEnabledMetric: MetricIconConfig? {
++        [MenuBarMetricType.session, .week, .fable, .api].lazy
++            .compactMap { type in enabledMetrics.first { $0.metricType == type } }
++            .first
++    }
++
+     /// Get enabled metrics sorted by order
+     var enabledMetrics: [MetricIconConfig] {
+         metrics
+diff --git a/Claude Usage/Views/Settings/Components/IconStylePicker.swift b/Claude Usage/Views/Settings/Components/IconStylePicker.swift
+index 3f57ba7..761ef9b 100644
+--- a/Claude Usage/Views/Settings/Components/IconStylePicker.swift	
++++ b/Claude Usage/Views/Settings/Components/IconStylePicker.swift	
+@@ -10,14 +10,17 @@ import SwiftUI
+ /// Custom picker for menu bar icon styles with visual previews
+ struct IconStylePicker: View {
+     @Binding var selectedStyle: MenuBarIconStyle
++    // API credits offer only a bar or the amount
++    var isAmount = false
+ 
+     var body: some View {
+         GeometryReader { geometry in
+             let cardWidth = (geometry.size.width - (12 * 4)) / 5  // 5 cards with 12px spacing
+             HStack(alignment: .top, spacing: 12) {
+-                ForEach(MenuBarIconStyle.allCases, id: \.self) { style in
++                ForEach(isAmount ? [.progressBar, .percentageOnly] : MenuBarIconStyle.allCases, id: \.self) { style in
+                     IconStyleCard(
+                         style: style,
++                        isAmount: isAmount,
+                         isSelected: selectedStyle == style,
+                         cardWidth: cardWidth,
+                         action: {
+@@ -34,6 +37,7 @@ struct IconStylePicker: View {
+ /// Individual icon style card
+ private struct IconStyleCard: View {
+     let style: MenuBarIconStyle
++    var isAmount = false
+     let isSelected: Bool
+     let cardWidth: CGFloat
+     let action: () -> Void
+@@ -42,7 +46,7 @@ private struct IconStyleCard: View {
+         VStack(spacing: 6) {
+             // Clickable icon area
+             Button(action: action) {
+-                IconPreviewLarge(style: style)
++                IconPreviewLarge(style: style, isAmount: isAmount)
+                     .frame(width: cardWidth, height: 50)
+                     .background(
+                         RoundedRectangle(cornerRadius: 6)
+@@ -60,7 +64,7 @@ private struct IconStyleCard: View {
+             .buttonStyle(.plain)
+ 
+             // Name - outside border
+-            Text(style.displayName)
++            Text(isAmount && style == .percentageOnly ? "Amount" : style.displayName)
+                 .font(.system(size: 9, weight: .medium))
+                 .foregroundColor(isSelected ? .primary : .secondary)
+                 .multilineTextAlignment(.center)
+@@ -75,6 +79,7 @@ private struct IconStyleCard: View {
+ /// Large icon style preview for cards
+ private struct IconPreviewLarge: View {
+     let style: MenuBarIconStyle
++    var isAmount = false
+ 
+     var body: some View {
+         VStack(spacing: 3) {
+@@ -111,7 +116,7 @@ private struct IconPreviewLarge: View {
+                     )
+ 
+             case .percentageOnly:
+-                Text("60%")
++                Text(isAmount ? "$162" : "60%")
+                     .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                     .foregroundColor(.green)
+ 
+diff --git a/Claude Usage/Views/Settings/Components/MetricIconCard.swift b/Claude Usage/Views/Settings/Components/MetricIconCard.swift
+index a5960c3..a515766 100644
+--- a/Claude Usage/Views/Settings/Components/MetricIconCard.swift	
++++ b/Claude Usage/Views/Settings/Components/MetricIconCard.swift	
+@@ -11,6 +11,7 @@ import SwiftUI
+ struct MetricIconCard: View {
+     let metricType: MenuBarMetricType
+     @Binding var config: MetricIconConfig
++    var canStack = false
+     let onConfigChanged: () -> Void
+ 
+     var body: some View {
+@@ -82,6 +83,33 @@ struct MetricIconCard: View {
+ 
+                     APIDisplayOptions(config: $config, onConfigChanged: onConfigChanged)
+                 }
++
++                // Progress bar extras
++                if metricType == .api || config.iconStyle == .progressBar {
++                    if metricType != .api {
++                        Toggle("Show percentage", isOn: Binding(
++                            get: { config.showPercentage ?? false },
++                            set: { newValue in
++                                config.showPercentage = newValue
++                                onConfigChanged()
++                            }
++                        ))
++                        .toggleStyle(.switch)
++                        .font(.system(size: 11, weight: .medium))
++                    }
++
++                    if canStack {
++                        Toggle("Stack", isOn: Binding(
++                            get: { config.stackUnderSession ?? false },
++                            set: { newValue in
++                                config.stackUnderSession = newValue
++                                onConfigChanged()
++                            }
++                        ))
++                        .toggleStyle(.switch)
++                        .font(.system(size: 11, weight: .medium))
++                    }
++                }
+             }
+         }
+         .padding(Spacing.md)
+@@ -187,6 +215,19 @@ private struct APIDisplayOptions: View {
+ 
+     var body: some View {
+         VStack(alignment: .leading, spacing: Spacing.sm) {
++            // Progress bar or plain amount
++            Text("ui.icon_style".localized)
++                .font(.system(size: 11, weight: .medium))
++                .foregroundColor(.secondary)
++
++            IconStylePicker(selectedStyle: Binding(
++                get: { config.iconStyle == .progressBar ? .progressBar : .percentageOnly },
++                set: { newValue in
++                    config.iconStyle = newValue
++                    onConfigChanged()
++                }
++            ), isAmount: true)
++
+             Text("ui.display_mode".localized)
+                 .font(.system(size: 11, weight: .medium))
+                 .foregroundColor(.secondary)
+@@ -209,6 +250,16 @@ private struct APIDisplayOptions: View {
+                 }
+             }
+             .pickerStyle(.radioGroup)
++
++            Toggle("Show precision", isOn: Binding(
++                get: { config.showPrecision ?? false },
++                set: { newValue in
++                    config.showPrecision = newValue
++                    onConfigChanged()
++                }
++            ))
++            .toggleStyle(.switch)
++            .font(.system(size: 11, weight: .medium))
+         }
+     }
+ }
+diff --git a/Claude Usage/Views/Settings/Profile/AppearanceSettingsView.swift b/Claude Usage/Views/Settings/Profile/AppearanceSettingsView.swift
+index f97cb6e..609441c 100644
+--- a/Claude Usage/Views/Settings/Profile/AppearanceSettingsView.swift	
++++ b/Claude Usage/Views/Settings/Profile/AppearanceSettingsView.swift	
+@@ -199,8 +199,10 @@ struct AppearanceSettingsView: View {
+                                     get: { configuration.metrics[weekIndex] },
+                                     set: { newValue in
+                                         configuration.metrics[weekIndex] = newValue
++                                        unstackOthers(than: newValue)
+                                     }
+                                 ),
++                                canStack: canStack(.week),
+                                 onConfigChanged: { saveConfiguration() }
+                             )
+                         }
+@@ -214,8 +216,10 @@ struct AppearanceSettingsView: View {
+                                     get: { configuration.metrics[fableIndex] },
+                                     set: { newValue in
+                                         configuration.metrics[fableIndex] = newValue
++                                        unstackOthers(than: newValue)
+                                     }
+                                 ),
++                                canStack: canStack(.fable),
+                                 onConfigChanged: { saveConfiguration() }
+                             )
+                         }
+@@ -229,8 +233,10 @@ struct AppearanceSettingsView: View {
+                                     get: { configuration.metrics[apiIndex] },
+                                     set: { newValue in
+                                         configuration.metrics[apiIndex] = newValue
++                                        unstackOthers(than: newValue)
+                                     }
+                                 ),
++                                canStack: canStack(.api),
+                                 onConfigChanged: { saveConfiguration() }
+                             )
+                         }
+@@ -259,6 +265,26 @@ struct AppearanceSettingsView: View {
+ 
+     // MARK: - Helper Methods
+ 
++    // Any enabled metric except the first one can stack under it
++    private func canStack(_ type: MenuBarMetricType) -> Bool {
++        var shown = configuration
++        if isSessionLimitAbsent {
++            for i in shown.metrics.indices where shown.metrics[i].metricType == .session {
++                shown.metrics[i].isEnabled = false
++            }
++        }
++        guard let first = shown.firstEnabledMetric else { return false }
++        return first.metricType != type && first.metricType != .api && first.iconStyle == .progressBar
++    }
++
++    // Only one metric can be stacked
++    private func unstackOthers(than config: MetricIconConfig) {
++        guard config.stackUnderSession == true else { return }
++        for i in configuration.metrics.indices where configuration.metrics[i].metricType != config.metricType {
++            configuration.metrics[i].stackUnderSession = false
++        }
++    }
++
+     private func saveConfiguration() {
+         // Allow all metrics to be disabled - will show default app logo
+         // No minimum enforcement needed
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,214 @@
+From 573fb02f0e39959f80384710575c7cc67108b5bd Mon Sep 17 00:00:00 2001
+From: Dmytro Vasyliev <24624324+dvasyliev@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 11:11:07 +0100
+Subject: [PATCH] feat: auto-switch profiles by priority order
+
+The order of profiles in Manage Profiles (new up/down buttons) is their
+priority. Auto-switch keeps the highest-priority profile with session and
+weekly capacity active, and returns to it once its limit resets.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ Claude Usage/MenuBar/MenuBarManager.swift     | 120 ++++++------------
+ .../Shared/Services/ProfileManager.swift      |   8 ++
+ .../Settings/App/ManageProfilesView.swift     |  12 ++
+ 3 files changed, 61 insertions(+), 79 deletions(-)
+
+diff --git a/Claude Usage/MenuBar/MenuBarManager.swift b/Claude Usage/MenuBar/MenuBarManager.swift
+index ece3c22..a41b647 100644
+--- a/Claude Usage/MenuBar/MenuBarManager.swift	
++++ b/Claude Usage/MenuBar/MenuBarManager.swift	
+@@ -84,8 +84,9 @@ class MenuBarManager: NSObject, ObservableObject {
+     // Track if we've handled the first profile switch (to allow returning to initial profile)
+     private var hasHandledFirstProfileSwitch = false
+ 
+-    // Track which profiles have already triggered auto-switch (prevents repeated firing)
+-    private var autoSwitchedProfileIds: Set<UUID> = []
++    // Prevents overlapping auto-switches
++    private var isAutoSwitching = false
++    private var failedSwitches: [UUID: Date] = [:]
+ 
+     // Observer for refresh interval changes
+     private var refreshIntervalObserver: NSKeyValueObservation?
+@@ -318,7 +319,6 @@ class MenuBarManager: NSObject, ObservableObject {
+         lastKnownWeeklyResetTime.removeValue(forKey: profileId)
+         lastKnownAPIResetTime.removeValue(forKey: profileId)
+         resetJustRecorded.removeValue(forKey: profileId)
+-        autoSwitchedProfileIds.remove(profileId)
+     }
+ 
+     // MARK: - Profile Observation
+@@ -1422,90 +1422,52 @@ class MenuBarManager: NSObject, ObservableObject {
+ 
+     // MARK: - Auto-Switch Profile on Session Limit
+ 
+-    /// Checks if the current profile hit 100% and switches to the next available one
++    /// Keeps the highest-priority profile with capacity active.
++    /// Priority is the list order in Manage Profiles.
+     private func checkAutoSwitchIfNeeded(usage: ClaudeUsage, currentProfile: Profile) {
+-        // Guard: feature must be enabled
+-        guard SharedDataStore.shared.loadAutoSwitchProfileEnabled() else { return }
+-
+-        // Guard: need more than 1 profile
+-        let profiles = profileManager.profiles
+-        guard profiles.count > 1 else { return }
+-
+-        let profileId = currentProfile.id
+-
+-        // If usage dropped below 100%, clear the flag (session reset)
+-        if usage.effectiveSessionPercentage < 100.0 {
+-            autoSwitchedProfileIds.remove(profileId)
+-            return
+-        }
+-
+-        // Guard: usage must be >= 100%
+-        guard usage.effectiveSessionPercentage >= 100.0 else { return }
+-
+-        // Guard: don't re-trigger for this profile
+-        guard !autoSwitchedProfileIds.contains(profileId) else { return }
+-
+-        // Mark as triggered
+-        autoSwitchedProfileIds.insert(profileId)
+-
+-        // Find the next available profile
+-        guard let nextProfile = findNextAvailableProfile(after: currentProfile) else {
+-            LoggingService.shared.log("AutoSwitch: All profiles at 100% or unavailable, staying on '\(currentProfile.name)'")
+-            return
+-        }
+-
+-        LoggingService.shared.log("AutoSwitch: Switching from '\(currentProfile.name)' to '\(nextProfile.name)'")
+-
+-        // Activate the next profile
+-        let fromName = currentProfile.name
+-        let toName = nextProfile.name
+-        let notificationSettings = currentProfile.notificationSettings
+-        Task {
+-            // A cancelled switch (e.g. the target's saved CLI login is dead) must not be announced
+-            guard await profileManager.activateProfile(nextProfile.id) else {
+-                LoggingService.shared.log("AutoSwitch: switch to '\(toName)' did not complete, staying on '\(fromName)'")
+-                return
+-            }
+-
+-            await MainActor.run {
+-                // Send notification
++        guard SharedDataStore.shared.loadAutoSwitchProfileEnabled(), !isAutoSwitching else { return }
++
++        let ranked = profileManager.profiles
++        guard let currentRank = ranked.firstIndex(where: { $0.id == currentProfile.id }) else { return }
++
++        func hasCapacity(_ usage: ClaudeUsage) -> Bool {
++            usage.effectiveSessionPercentage < 100.0
++                && (usage.weeklyResetTime < Date() || usage.weeklyPercentage < 100.0)
++        }
++
++        // While the current profile has capacity, only a higher-priority one may replace it
++        let pool = hasCapacity(usage) ? Array(ranked.prefix(currentRank)) : ranked
++        let candidates = pool.filter {
++            $0.id != currentProfile.id && $0.provider == currentProfile.provider
++                // An expired CLI token is fine: activateProfile refreshes it
++                && ($0.hasUsageCredentials || $0.cliCredentialsJSON != nil)
++                && $0.claudeUsage.map(hasCapacity) ?? true
++                // Do not repeat the "login expired" alert on every refresh
++                && Date().timeIntervalSince(failedSwitches[$0.id] ?? .distantPast) > 3600
++        }
++        guard !candidates.isEmpty else { return }
++
++        isAutoSwitching = true
++        Task { @MainActor in
++            defer { isAutoSwitching = false }
++            for target in candidates {
++                // A dead saved CLI login cancels the switch: try the next one
++                guard await profileManager.activateProfile(target.id) else {
++                    failedSwitches[target.id] = Date()
++                    continue
++                }
++                LoggingService.shared.log("AutoSwitch: '\(currentProfile.name)' -> '\(target.name)'")
+                 NotificationManager.shared.sendAutoSwitchNotification(
+-                    fromProfile: fromName,
+-                    toProfile: toName,
+-                    settings: notificationSettings
++                    fromProfile: currentProfile.name,
++                    toProfile: target.name,
++                    settings: currentProfile.notificationSettings
+                 )
+-
+-                // Post notification for UI reactivity
+                 NotificationCenter.default.post(name: .autoSwitchProfileTriggered, object: nil)
++                return
+             }
+         }
+     }
+ 
+-    /// Finds the next profile with available session capacity, wrapping around
+-    private func findNextAvailableProfile(after currentProfile: Profile) -> Profile? {
+-        let profiles = profileManager.profiles
+-        guard let currentIndex = profiles.firstIndex(where: { $0.id == currentProfile.id }) else { return nil }
+-
+-        let count = profiles.count
+-        for offset in 1..<count {
+-            let index = (currentIndex + offset) % count
+-            let candidate = profiles[index]
+-
+-            // Must have usage credentials
+-            guard candidate.hasUsageCredentials else { continue }
+-
+-            // If no saved usage data, treat as available
+-            guard let candidateUsage = candidate.claudeUsage else { return candidate }
+-
+-            // Must be below 100%
+-            if candidateUsage.effectiveSessionPercentage < 100.0 {
+-                return candidate
+-            }
+-        }
+-
+-        return nil
+-    }
+-
+     // MARK: - Reset Detection for History Recording
+ 
+     /// Checks if a session reset occurred and records a snapshot if so
+diff --git a/Claude Usage/Shared/Services/ProfileManager.swift b/Claude Usage/Shared/Services/ProfileManager.swift
+index 568ef29..fa765ba 100644
+--- a/Claude Usage/Shared/Services/ProfileManager.swift	
++++ b/Claude Usage/Shared/Services/ProfileManager.swift	
+@@ -114,6 +114,14 @@ class ProfileManager: ObservableObject {
+         }
+     }
+ 
++    /// Moves a profile up (-1) or down (+1) in the auto-switch priority
++    func moveProfile(_ id: UUID, by offset: Int) {
++        guard let index = profiles.firstIndex(where: { $0.id == id }),
++              profiles.indices.contains(index + offset) else { return }
++        profiles.swapAt(index, index + offset)
++        profileStore.saveProfiles(profiles)
++    }
++
+     func deleteProfile(_ id: UUID) throws {
+         guard profiles.count > 1 else {
+             throw ProfileError.cannotDeleteLastProfile
+diff --git a/Claude Usage/Views/Settings/App/ManageProfilesView.swift b/Claude Usage/Views/Settings/App/ManageProfilesView.swift
+index afdb890..e517331 100644
+--- a/Claude Usage/Views/Settings/App/ManageProfilesView.swift	
++++ b/Claude Usage/Views/Settings/App/ManageProfilesView.swift	
+@@ -411,6 +411,18 @@ struct ProfileRow: View {
+             // Actions
+             HStack(spacing: 8) {
+                 if !isEditing {
++                    // Priority Buttons
++                    ForEach([(-1, "chevron.up"), (1, "chevron.down")], id: \.0) { offset, icon in
++                        Button(action: {
++                            profileManager.moveProfile(profile.id, by: offset)
++                        }) {
++                            Image(systemName: icon)
++                                .font(.system(size: 12))
++                        }
++                        .buttonStyle(.plain)
++                        .disabled(profile.id == (offset < 0 ? profileManager.profiles.first : profileManager.profiles.last)?.id)
++                    }
++
+                     // Rename Button
+                     Button(action: {
+                         editedName = profile.name
+-- 
+2.54.0 (Apple Git-157)
+
